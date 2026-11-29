@@ -6,6 +6,22 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 From 0.1.19, `### Changes` has `#### For players` (what a player sees) and `#### For developers` (small optimisations,
 measurements and diagnostics, and what is off by default with the reason); the summary only says what matters most.
 
+## 0.1.22
+
+**Faster 2–4 player split-screen race starts when DLSS/FSR 3.1 is enabled** (#600, #449): `MKW_REPLAY_PAR` multi-threaded command recording now remains active whenever temporal upscaling is inactive (including 2–4 player split screen and menus), and `MKW_SUBMIT_CATCHUP=overlap` pipelines up to 2 unheld submissions so multi-view frames never stall mid-frame.
+
+### Changes
+
+#### For players
+
+- **Multi-threaded replay stays enabled in split screen with DLSS/FSR 3.1 selected (#600, #449):** `vk_tmp_in_order()` now yields serial recording after 4 consecutive frames without upscaler/SMAA activity (such as 2–4 player split-screen races and menus), allowing `MKW_REPLAY_PAR` chunk threads to record split-screen command buffers across all CPU cores while still keeping 1-player DLSS/FSR 3.1 strictly ordered.
+- **2-submit unheld pipeline depth in `MKW_SUBMIT_CATCHUP=overlap`:** split-screen frames issue 2 unheld submissions per frame; tracking a 2-slot unheld history (`unheld_hist[2]`) avoids blocking between the first and second half of the same frame while keeping `SAMPLES_PASSED` queries synchronized immediately.
+
+### Tested
+
+- Compiled modified C units (`frame_jit.c`, `perf.c`, `nvn_api_core.c`) with `-Wall -Werror` and validated `cfg_rows.py`, `notes.py --version 0.1.22`, and `test_overlap.py`.
+- Full Windows x64 package compiled via GitHub Actions `Release` workflow (`v0.1.22`).
+
 ## 0.1.21
 
 **Faster 2–4 player split screen on Windows** (#600, #449, #670): command submissions now overlap CPU recording with replay and GPU execution instead of serializing every submit synchronously, tight NVN event polling yields its virtual core under `NCORE=6`, low-latency frame-budget estimation clamps single-window stall outliers, and worst-frame telemetry tracks cross-thread GPU fence/drain waits.

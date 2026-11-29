@@ -546,6 +546,8 @@ static struct {
     Img pre;                     // the tonemapped scene before SMAA (the SMAA blend's tex slot 0)
     VkImage smaa_out;            // the SMAA blend's target: what the game's upscale dispatch reads
     uint64_t upscale_frame;      // the last frame with the game's upscale dispatch
+    uint64_t active_frame;       // the last frame that saw SMAA+camera or upscaler activity (controls vk_tmp_in_order)
+    int in_order;                // 1 while the upscaler is actively processing frames (disables MKW_REPLAY_PAR)
     int done;                    // the upscaler ran this frame
     uint64_t frame;              // the game frame being recorded (presents so far)
     // jitter: decided at the present before the frame
@@ -599,10 +601,17 @@ static void read_cfg(void) {
     unsigned v = cfg_version();
     if (v == T.cfg_seen) return;
     T.cfg_seen = v;
+    int prev_eng = T.engine;
     int asked = vk_tmp_engine();
     T.engine = asked;
     if (T.engine == VK_TMP_DLSS && !N.dlss) T.engine = VK_TMP_OFF;
     if (T.engine == VK_TMP_FSR3 && !vk_tmp_ffx_load()) T.engine = VK_TMP_OFF;
+    if (T.engine != VK_TMP_OFF && T.engine != prev_eng) {
+        __atomic_store_n(&T.active_frame, T.frame, __ATOMIC_RELEASE);
+        __atomic_store_n(&T.in_order, 1, __ATOMIC_RELEASE);
+    } else if (T.engine == VK_TMP_OFF) {
+        __atomic_store_n(&T.in_order, 0, __ATOMIC_RELEASE);
+    }
     // the camera block from each submission's own copy (vk_usnap_peek): a host copy of every uniform snapshot, off in
     // main, so only once an engine runs (it stays on after)
     if (T.engine != VK_TMP_OFF) vk_usnap_host_wanted = 1;
@@ -637,7 +646,10 @@ static float halton(uint32_t i, uint32_t b) {
     return r;
 }
 
-int vk_tmp_in_order(void) { return __atomic_load_n(&T.engine, __ATOMIC_RELAXED) != VK_TMP_OFF; }
+int vk_tmp_in_order(void) {
+    return __atomic_load_n(&T.engine, __ATOMIC_RELAXED) != VK_TMP_OFF &&
+           __atomic_load_n(&T.in_order, __ATOMIC_RELAXED);
+}
 
 void vk_tmp_viewport(const VkExec *ex, VkViewport *v) {
     (void)ex;
@@ -709,13 +721,24 @@ int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
             wheel_feel_camera((uintptr_t)u->addr, (const float *)(b + 11 * 16), ex->pass_w, ex->pass_h);
         }
     }
+    int ord = __atomic_load_n(&T.in_order, __ATOMIC_RELAXED);
     if (T.engine != VK_TMP_OFF && vs) {
         const p_bind_buf *u = &ex->ubo[0][1];
         int cam = u->size == CAM_BYTES && u->addr;
         if (cam && scene_pass(ex)) capture_camera(ex);
-        // the scene's depth alternates between two images from frame to frame (traced 15/11/2026): a draw with the
-        // camera into a depth of last frame's scene size is the scene's
-        jit = cam && T.debug != 3 && T.jdepth && scene_pass(ex) && ex->pass_w == T.jw && ex->pass_h == T.jh;
+        if (ord) {
+            // the scene's depth alternates between two images from frame to frame (traced 15/11/2026): a draw with the
+            // camera into a depth of last frame's scene size is the scene's
+            jit = cam && T.debug != 3 && T.jdepth && scene_pass(ex) && ex->pass_w == T.jw && ex->pass_h == T.jh;
+        }
+    }
+    if (!ord) {
+        // When MKW_REPLAY_PAR is active (split-screen/menu/loading), chunk threads must not mutate T.draw_jit/T.pre/T.smaa_out.
+        if (T.engine != VK_TMP_OFF && fs && smaa_pass(fs) == 3 && __atomic_load_n(&T.cam_ok, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&T.active_frame, T.frame, __ATOMIC_RELEASE);
+            __atomic_store_n(&T.in_order, 1, __ATOMIC_RELEASE);
+        }
+        return 1;
     }
     {
         static int on = -1, n;
@@ -1736,6 +1759,11 @@ void vk_tmp_present(uint64_t frame) {
         rt_log("temporal: the screen target at %ux%u in %llu frames (%llu passes moved there)", R.big.w, R.big.h,
                (unsigned long long)RT.frames, (unsigned long long)RT.swaps);
     if (!T.done) T.jdepth = VK_NULL_HANDLE;   // no upscale this frame: nothing to jitter for
+    if (T.done) __atomic_store_n(&T.active_frame, T.frame, __ATOMIC_RELEASE);
+    else if (T.engine == VK_TMP_OFF || T.frame > __atomic_load_n(&T.active_frame, __ATOMIC_RELAXED) + 4) {
+        __atomic_store_n(&T.in_order, 0, __ATOMIC_RELEASE);
+        T.draw_jit = 0;
+    }
     T.done = 0;
     T.frame = frame + 1;
 }

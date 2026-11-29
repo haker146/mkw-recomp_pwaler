@@ -896,7 +896,7 @@ NVN_API(nvnQueueSubmitCommands) {
     if (gfx_replay_async()) {
         // Prepare and queue under one lock: submit numbers follow queue order (gfx_replayed_submits).
         static PlatMutex submit_lock = PLAT_MUTEX_INIT;
-        static uint64_t last_unheld;
+        static uint64_t unheld_hist[2];
         uint64_t local[32], *hs = n <= 32 ? local : malloc(sizeof *hs * (size_t)n);
         if (!hs) rt_fatal("nvn: out of memory (submit of %d handles)", n);
         plat_mutex_lock(&submit_lock);
@@ -910,8 +910,10 @@ NVN_API(nvnQueueSubmitCommands) {
             nvn_qorder_attach(fe, slot);
         } else {
             f = gfx_backend()->submit(hs, n);
-            prev_unheld = last_unheld;
-            last_unheld = f;
+            // Pipeline depth 2 unheld submits (split screen issues 2 unheld submits per frame: wait on the older one).
+            prev_unheld = unheld_hist[0];
+            unheld_hist[0] = unheld_hist[1];
+            unheld_hist[1] = f;
         }
         early_watch_submit(f);
         simtrace("sub", f, (uint64_t)n, (uint64_t)held);   // MKW_SIMTRACE: in queue order, under the submit lock
@@ -954,7 +956,7 @@ NVN_API(nvnQueueSubmitCommands) {
         catchup = (only_reports || overlap) ? 1 : rt_knob("SUBMIT_CATCHUP", eff);
         rt_log("nvn: submits wait for their replay and GPU work%s (MKW_SUBMIT_CATCHUP)",
                !catchup ? ": off" : catchup == 2 ? " in the B blocks" : only_reports ? " when they report samples passed"
-               : overlap ? " (pipelined overlap, <=1 unheld submit behind)" : "");
+               : overlap ? " (pipelined overlap, <=2 unheld submits behind)" : "");
     }
     c_mode = catchup, is_rep = only_reports, is_ov = overlap;
     if (c_mode == 2 && RT_KNOB_ON(c_mode) != last) {
