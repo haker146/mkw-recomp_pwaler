@@ -770,19 +770,35 @@ NVN_API(nvnEventGetValue) {
     plat_mutex_unlock(&ev_lock);
     const GfxBackend *b = gfx_backend();
     uint64_t r = __atomic_add_fetch(&ev_reads, 1, __ATOMIC_RELAXED);
+    static _Thread_local const volatile uint32_t *poll_addr;
+    static _Thread_local uint32_t poll_val, poll_n;
+    uint32_t cur = *e->val;
     if (f && b->fence_done() < f) {
         __atomic_fetch_add(&ev_pending, 1, __ATOMIC_RELAXED);
         if (RT_KNOB_ON(wait)) {
             NVN_BLOCKING();
             b->fence_wait(f, 200000000ull);
             __atomic_fetch_add(&ev_waited, 1, __ATOMIC_RELAXED);
+            poll_n = 0;
+        } else {
+            if (poll_addr == e->val && poll_val == cur) poll_n++;
+            else poll_addr = e->val, poll_val = cur, poll_n = 1;
+            // Tight guest spin-polls on an incomplete event hold a virtual core under NCORE=6; yield briefly after 8 unchanged polls.
+            if (poll_n >= 8) {
+                NVN_BLOCKING();
+                b->fence_wait(f, 250000ull);
+                poll_n = 0;
+                cur = *e->val;
+            }
         }
+    } else {
+        poll_n = 0;
     }
     if (r % 3000 == 0)
         rt_log("nvn: EventGetValue: 3000 reads, %llu of an event whose submit was not done, %llu waited (MKW_EVENT_WAIT)",
                (unsigned long long)__atomic_exchange_n(&ev_pending, 0, __ATOMIC_RELAXED),
                (unsigned long long)__atomic_exchange_n(&ev_waited, 0, __ATOMIC_RELAXED));
-    ret_x(c, *e->val);
+    ret_x(c, cur);
 }
 // void nvnEventSignal(NVNevent *e, NVNeventSignalMode mode, uint32_t value)
 NVN_API(nvnEventSignal) {
@@ -874,15 +890,18 @@ NVN_API(nvnQueueSubmitCommands) {
     NVN_BLOCKING();
     cpuctr_tick(CPUCTR_GAME);   // MKW_CPU_COUNTERS: the game's thread since its last submission
     q->submits++;
-    uint64_t f;
+    uint64_t f, prev_unheld = 0;
+    uint32_t sub_sp = 0, sub_rep = 0, sub_ev = 0;
     int held = 0;
     if (gfx_replay_async()) {
         // Prepare and queue under one lock: submit numbers follow queue order (gfx_replayed_submits).
         static PlatMutex submit_lock = PLAT_MUTEX_INIT;
+        static uint64_t last_unheld;
         uint64_t local[32], *hs = n <= 32 ? local : malloc(sizeof *hs * (size_t)n);
         if (!hs) rt_fatal("nvn: out of memory (submit of %d handles)", n);
         plat_mutex_lock(&submit_lock);
         nvn_submit_prepare_async(h, hs, n);
+        sub_sp = nvn_sub_sp_reports, sub_rep = nvn_sub_reports, sub_ev = nvn_sub_events;
         void *fe;
         held = gfx_backend()->submit_held && nvn_qorder_submit(q, hs, n, &fe);
         if (held) {   // (work that waits for another queue's: nvn_qorder.c fills it in)
@@ -891,6 +910,8 @@ NVN_API(nvnQueueSubmitCommands) {
             nvn_qorder_attach(fe, slot);
         } else {
             f = gfx_backend()->submit(hs, n);
+            prev_unheld = last_unheld;
+            last_unheld = f;
         }
         early_watch_submit(f);
         simtrace("sub", f, (uint64_t)n, (uint64_t)held);   // MKW_SIMTRACE: in queue order, under the submit lock
@@ -898,21 +919,27 @@ NVN_API(nvnQueueSubmitCommands) {
         if (hs != local) free(hs);
     } else {
         nvn_submit_prepare(h, n);
+        sub_sp = nvn_sub_sp_reports, sub_rep = nvn_sub_reports, sub_ev = nvn_sub_events;
         f = gfx_backend()->submit(h, n);
         early_watch_submit(f);
         simtrace("sub", f, (uint64_t)n, 0);
     }
-    // MKW_SUBMIT_CATCHUP (default 1, 0 when MKW_EARLY_READ waits: Linux; "ab"): the submit returns once its replay and GPU work are done, as on the console,
-    // where the GPU runs a submit right after it and what it writes (timestamps the game decides what to draw with,
-    // among others) is there when the CPU reads it. With the replay ~3 submits behind, trees and cacti flickered dark for
-    // one frame (lf9: 1 such frame with it, ~32 without in the same stretch). It costs ~6 ms a frame (37 against 31 in
-    // the race, lf8-lf9); Adrià chose it over the flicker (06/11/2026). 0: the replay runs behind, as before.
+    // MKW_SUBMIT_CATCHUP (default "overlap" when MKW_EARLY_READ waits is off: Windows; "0" on Linux; "ab"):
+    // "1": the submit returns once its replay and GPU work are done, as on the console, where the GPU runs a submit
+    // right after it and what it writes (timestamps the game decides what to draw with, among others) is there when the
+    // CPU reads it. With the replay ~3 submits behind, trees and cacti flickered dark for one frame (lf9: 1 such frame
+    // with it, ~32 without in the same stretch). It costs ~6 ms a frame (37 against 31 in the race, lf8-lf9); Adrià
+    // chose it over the flicker (06/11/2026). 0: the replay runs behind, as before.
     // MKW_SUBMIT_CATCHUP=report: only submits that report a samples-passed count wait (occlusion queries, whose results
-    // the CPU reads back: here they reach memory at the fence, a frame later than on the console). One census line every
-    // 1,500 submits.
-    static int catchup = -1, last = -1, only_reports;
+    // the CPU reads back: here they reach memory at the fence, a frame later than on the console).
+    // MKW_SUBMIT_CATCHUP=overlap: samples-passed submits wait for `f`; others wait only for `prev_unheld` so CPU prep
+    // overlaps with replay/GPU while bounding lag to <= 1 unheld submit. One census line every 1,500 submits.
+    static int catchup = -1, last = -1, only_reports, overlap;
+    static PlatMutex census_lock = PLAT_MUTEX_INIT;
     static uint64_t cs_n, cs_sp, cs_rep, cs_ev, cs_sp_n;
-    cs_n++, cs_sp += nvn_sub_sp_reports, cs_rep += nvn_sub_reports, cs_ev += nvn_sub_events, cs_sp_n += nvn_sub_sp_reports != 0;
+    int c_mode, is_rep, is_ov, log_ab = 0;
+    plat_mutex_lock(&census_lock);
+    cs_n++, cs_sp += sub_sp, cs_rep += sub_rep, cs_ev += sub_ev, cs_sp_n += sub_sp != 0;
     if (cs_n == 1500) {
         rt_log("nvn: submits since the last line: 1500, %llu with samples-passed reports (%llu reports), %llu other "
                "reports, %llu event signals", (unsigned long long)cs_sp_n, (unsigned long long)cs_sp,
@@ -921,22 +948,35 @@ NVN_API(nvnQueueSubmitCommands) {
     }
     if (catchup < 0) {
         const char *e = cfg_get("MKW_SUBMIT_CATCHUP");
-        only_reports = e && !strcmp(e, "report");
-        catchup = only_reports ? 1 : rt_knob("SUBMIT_CATCHUP", mem_early_waits() ? "0" : "1");
+        const char *eff = e && *e ? e : (mem_early_waits() ? "0" : "overlap");
+        only_reports = !strcmp(eff, "report");
+        overlap = !strcmp(eff, "overlap");
+        catchup = (only_reports || overlap) ? 1 : rt_knob("SUBMIT_CATCHUP", eff);
         rt_log("nvn: submits wait for their replay and GPU work%s (MKW_SUBMIT_CATCHUP)",
-               !catchup ? ": off" : catchup == 2 ? " in the B blocks" : only_reports ? " when they report samples passed" : "");
+               !catchup ? ": off" : catchup == 2 ? " in the B blocks" : only_reports ? " when they report samples passed"
+               : overlap ? " (pipelined overlap, <=1 unheld submit behind)" : "");
     }
-    if (catchup == 2 && RT_KNOB_ON(catchup) != last)
-        last = RT_KNOB_ON(catchup), rt_log("indb: f%llu catchup %s",
-                                           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
-                                           last ? "on" : "off");
+    c_mode = catchup, is_rep = only_reports, is_ov = overlap;
+    if (c_mode == 2 && RT_KNOB_ON(c_mode) != last) {
+        last = RT_KNOB_ON(c_mode);
+        log_ab = 1;
+    }
+    plat_mutex_unlock(&census_lock);
+    if (log_ab)
+        rt_log("indb: f%llu catchup %s", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+               last ? "on" : "off");
     ev_note_submit(f);
     if (seqwatch_probe())   // MKW_PROBE: each submit's fence and queue, against the early-read waits' writers
         rt_log("nvn: probe submit fence %llu on queue %p, %d handles (first %p)%s at %.3f ms", (unsigned long long)f,
                (void *)q, n, n ? (void *)(uintptr_t)h[0] : NULL, held ? ", held" : "", (double)plat_now_ns() / 1e6);
     // (not a held one: the console's GPU stops at its wait too, until the other queue's submit; that one waits for both)
-    if (catchup && RT_KNOB_ON(catchup) && gfx_replay_async() && !held && (!only_reports || nvn_sub_sp_reports))
-        gfx_backend()->fence_wait(f, 500000000ull);
+    if (c_mode && RT_KNOB_ON(c_mode) && gfx_replay_async() && !held) {
+        uint64_t wait_f = 0;
+        if (is_rep) wait_f = sub_sp ? f : 0;
+        else if (is_ov) wait_f = sub_sp ? f : prev_unheld;
+        else wait_f = f;
+        if (wait_f) gfx_backend()->fence_wait(wait_f, 500000000ull);
+    }
     uint64_t prev = __atomic_load_n(&last_fence, __ATOMIC_RELAXED);
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
 }

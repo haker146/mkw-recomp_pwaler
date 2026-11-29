@@ -6,6 +6,28 @@ its issue, #N), `### Tested` (what was run from the packages before publishing) 
 From 0.1.19, `### Changes` has `#### For players` (what a player sees) and `#### For developers` (small optimisations,
 measurements and diagnostics, and what is off by default with the reason); the summary only says what matters most.
 
+## 0.1.21
+
+**Faster 2–4 player split screen on Windows** (#600, #449, #670): command submissions now overlap CPU recording with replay and GPU execution instead of serializing every submit synchronously, tight NVN event polling yields its virtual core under `NCORE=6`, low-latency frame-budget estimation clamps single-window stall outliers, and worst-frame telemetry tracks cross-thread GPU fence/drain waits.
+
+### Changes
+
+#### For players
+
+- **Split-screen CPU/Replay/GPU pipelining (#600, #449):** on Windows (`MKW_EARLY_READ` off), `MKW_SUBMIT_CATCHUP` now defaults to `overlap`, letting normal submits overlap with the previous unheld submit while bounding replay lag to at most one unheld submit (and still waiting immediately on `SAMPLES_PASSED` queries).
+- **Reduced virtual-core starvation on NVN event spin-polls (#600):** repeated unchanged incomplete polls in `nvnEventGetValue` now release their virtual core (`NVN_BLOCKING`) with a bounded 250 us wait instead of monopolizing one of the 6 application cores.
+- **Stable low-latency acquire pacing after transient hitches:** `frame_jit` clamps isolated single-frame stall outliers against 3x median work so one hitch does not inflate `jit: acquire` budgets for the next 32 frames.
+
+#### For developers
+
+- **Cross-thread wait visibility (`perf.c`):** `perf_end` and `ft_report` (`worst frame` / `perf: slow frame`) now record `PERF_FENCE` and `PERF_DRAIN` waits spent on non-render/non-replay worker threads and print them when non-zero.
+- Fixed a race reading `nvn_sub_sp_reports` / `nvn_sub_reports` / `nvn_sub_events` outside `submit_lock` in `nvnQueueSubmitCommands`.
+
+### Tested
+
+- Syntax- and warning-checked modified C translation units (`frame_jit.c`, `perf.c`, `nvn_api_core.c`) and validated repository consistency scripts (`cfg_rows.py`, `notes.py`).
+- Windows x64 package built via GitHub Actions workflow (`windows` / `release.yml`).
+
 ## 0.1.20
 
 **The memory leak of 0.1.19 is fixed**: with game 1.8.0 at `resolution = 1440`, Windows ran out of memory after

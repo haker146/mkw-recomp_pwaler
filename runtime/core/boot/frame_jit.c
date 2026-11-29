@@ -64,7 +64,12 @@ static int64_t budget(void) {   // lk held: the 90th percentile of the last budg
     int64_t v[WORKS];
     memcpy(v, work, sizeof v);
     qsort(v, WORKS, sizeof v[0], cmp_i64);
-    return v[WORKS * 9 / 10] + MARGIN_NS;
+    int64_t med = v[WORKS / 2], p90 = v[WORKS * 9 / 10];
+    // Clamp isolated stall spikes against median work so one slow-frame burst does not distort acquire budgets for 32 frames.
+    int64_t cap = med > 0 && med < INT64_MAX / 3 ? med * 3 : INT64_MAX;
+    if (cap < 100000000ll) cap = 100000000ll;
+    if (p90 > cap) p90 = cap;
+    return p90 + MARGIN_NS;
 }
 
 uint64_t frame_jit_start(uint64_t next_slot) {

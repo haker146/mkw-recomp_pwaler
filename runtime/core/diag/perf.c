@@ -58,6 +58,7 @@ void prof_write(void) {   // everything a run writes at exit for its diagnostics
 // ---- MKW_TRACE=perf: frame interval and the time the render thread spends waiting, logged every 60 presents. The
 // flight recorder (MKW_FLIGHT=1, flight.c) takes the same numbers per frame.
 static uint64_t wait_ns[PERF_N], frame_ns[PERF_N], worst_ns[PERF_N];   // window totals, this frame, the slowest frame
+static volatile int64_t frame_other_fence_ns;                            // PERF_FENCE / PERF_DRAIN on other threads this frame
 
 uint64_t perf_begin(void) { return kern_now_ns(); }
 
@@ -67,8 +68,11 @@ void perf_main_thread(void) { prof_main_tid = plat_thread_id(); }
 void perf_end(int kind, uint64_t t0) {
     if (!t0) return;
     uint32_t tid = plat_thread_id();
-    if (tid != prof_render_tid && tid != prof_replay_tid) return;
     uint64_t d = kern_now_ns() - t0;
+    if (tid != prof_render_tid && tid != prof_replay_tid) {
+        if (kind == PERF_FENCE || kind == PERF_DRAIN) plat_add64(&frame_other_fence_ns, (int64_t)d);
+        return;
+    }
     if (tid == prof_render_tid && !prof_replay_tid) {   // one thread adds: no atomics on the synchronous path
         wait_ns[kind] += d;
         frame_ns[kind] += d;
@@ -110,7 +114,7 @@ void perf_count(int kind) {
 #define FT_BINS 1024              // 0.25 ms bins up to 256 ms; slower frames land in the last bin
 #define FT_WORST 5
 #define FT_PERIOD_NS 60000000000ull
-typedef struct { uint64_t frame, ns, wait[PERF_N], replay; } FtWorst;
+typedef struct { uint64_t frame, ns, wait[PERF_N], replay, other_wait; } FtWorst;
 static struct {
     uint64_t t0, frames, sum, over25, over50, over100;
     uint32_t hist[FT_BINS];
@@ -131,10 +135,17 @@ static void ft_report(uint64_t now, const char *tag) {
                (unsigned long long)ft.over25, (unsigned long long)ft.over50, (unsigned long long)ft.over100);
         for (int i = 0; i < ft.nworst; i++) {
             const FtWorst *w = &ft.worst[i];
-            rt_log("frametime:   worst frame %llu: %.1f ms; pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f",
-                   (unsigned long long)w->frame, w->ns / 1e6, w->wait[PERF_PIPE] / 1e6,
-                   w->wait[PERF_TEX] / 1e6, w->wait[PERF_ASTC] / 1e6, w->replay / 1e6,
-                   (w->wait[PERF_FENCE] + w->wait[PERF_DRAIN]) / 1e6, w->wait[PERF_PACE] / 1e6);
+            if (w->other_wait)
+                rt_log("frametime:   worst frame %llu: %.1f ms; pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f, other threads fence/drain %.1f",
+                       (unsigned long long)w->frame, w->ns / 1e6, w->wait[PERF_PIPE] / 1e6,
+                       w->wait[PERF_TEX] / 1e6, w->wait[PERF_ASTC] / 1e6, w->replay / 1e6,
+                       (w->wait[PERF_FENCE] + w->wait[PERF_DRAIN]) / 1e6, w->wait[PERF_PACE] / 1e6,
+                       w->other_wait / 1e6);
+            else
+                rt_log("frametime:   worst frame %llu: %.1f ms; pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f",
+                       (unsigned long long)w->frame, w->ns / 1e6, w->wait[PERF_PIPE] / 1e6,
+                       w->wait[PERF_TEX] / 1e6, w->wait[PERF_ASTC] / 1e6, w->replay / 1e6,
+                       (w->wait[PERF_FENCE] + w->wait[PERF_DRAIN]) / 1e6, w->wait[PERF_PACE] / 1e6);
         }
     }
     memset(&ft, 0, sizeof ft);
@@ -153,9 +164,11 @@ void perf_summary_flush(void) {   // at exit (prof_write)
     summary_t0 = 0;
 }
 
-// Returns the replay time since the previous present.
-static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
+// Returns the replay time since the previous present; optionally stores cross-thread fence/drain waits.
+static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d, uint64_t *other_out) {
     int64_t rep = plat_xchg64(&frame_replay_ns, 0);
+    uint64_t other = (uint64_t)plat_xchg64(&frame_other_fence_ns, 0);
+    if (other_out) *other_out = other;
     if (!summary_t0) {   // the first present starts the period; there is no interval yet
         summary_t0 = now;
         ft.t0 = now;
@@ -175,6 +188,7 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
         ft.worst[i].ns = d;
         memcpy(ft.worst[i].wait, frame_ns, sizeof frame_ns);
         ft.worst[i].replay = (uint64_t)rep;
+        ft.worst[i].other_wait = other;
     }
     if (now - summary_t0 >= FT_PERIOD_NS) {
         ft_report(now, "60 s");
@@ -279,7 +293,8 @@ void perf_present(uint64_t frame) {
     if (!seqwatch_window()) hostfn_time_report(frame);
     uint64_t now = kern_now_ns(), d = last ? now - last : 0;
     prof_sampler_frame(frame, now, last ? d : 0);
-    uint64_t rep = ft_frame(frame, now, d);   // d is 0 on the first present: it only starts the period
+    uint64_t other_wait = 0;
+    uint64_t rep = ft_frame(frame, now, d, &other_wait);   // d is 0 on the first present: it only starts the period
     frames_row(frame, d, frame_ns, rep);
     simtrace("pr", frame, 0, 0);
     ab_b += rt_ab();
@@ -302,11 +317,18 @@ void perf_present(uint64_t frame) {
         sum += d;
         n++;
         if (d > max) max = d, memcpy(worst_ns, frame_ns, sizeof worst_ns);
-        if (d >= slow_ns)
-            rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f texture %.1f astc %.1f fence %.1f pacing %.1f",
-                   (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6,
-                   frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
-                   frame_ns[PERF_PACE] / 1e6);
+        if (d >= slow_ns) {
+            if (other_wait)
+                rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f texture %.1f astc %.1f fence %.1f pacing %.1f other threads fence/drain %.1f",
+                       (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6,
+                       frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
+                       frame_ns[PERF_PACE] / 1e6, other_wait / 1e6);
+            else
+                rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f texture %.1f astc %.1f fence %.1f pacing %.1f",
+                       (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6,
+                       frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
+                       frame_ns[PERF_PACE] / 1e6);
+        }
     }
     memset(frame_ns, 0, sizeof frame_ns);
     last = now;
